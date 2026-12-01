@@ -167,7 +167,7 @@
     "@typescript-eslint/eslint-plugin": "8.73.0",
     "@typescript-eslint/parser": "8.73.0",
     "css-tree": "3.2.1",
-    "eslint": "10.15.0",
+    "eslint": "10.16.0",
     "globals": "17.14.0",
     "jsqr": "1.4.0",
     "parse5": "8.1.1",
