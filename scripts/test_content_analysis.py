@@ -8,6 +8,33 @@ from analyze_content import analyze, document
 
 
 class ContentTests(unittest.TestCase):
+    def test_pdf_extracts_text_in_page_order_without_ocr(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import ContentStream, DictionaryObject, NameObject
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'sample.pdf'
+            writer = PdfWriter()
+            font = DictionaryObject({
+                NameObject('/Type'): NameObject('/Font'),
+                NameObject('/Subtype'): NameObject('/Type1'),
+                NameObject('/BaseFont'): NameObject('/Helvetica'),
+            })
+            for text in ('First page', 'Second page'):
+                page = writer.add_blank_page(width=200, height=100)
+                page['/Resources'][NameObject('/Font')] = DictionaryObject({NameObject('/F1'): font})
+                stream = ContentStream(None, writer)
+                stream.set_data(f'BT /F1 12 Tf 10 50 Td ({text}) Tj ET'.encode('ascii'))
+                page.replace_contents(stream)
+            writer.write(path)
+
+            result = document(path, root)
+            self.assertEqual(result['text'], '[Page 1]\nFirst page\n[Page 2]\nSecond page')
+            self.assertEqual(result['pages'], 2)
+            self.assertEqual(result['ocrPages'], [])
+            self.assertFalse(result['partial'])
+
     def test_xlsx_string_positions_and_formula(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); path = root / 'sheet.xlsx'
