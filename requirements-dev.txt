@@ -1,2 +1,5 @@
 -r requirements.txt
+# Test the content runtime's PDF version without installing its OCR and ASR stack.
+-c requirements-content.txt
+pypdf
 ruff==0.17.5
