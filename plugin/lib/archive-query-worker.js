@@ -182,13 +182,34 @@ function sessions(catalog, scope, q, budget) {
       .map(r => ({ talker: text(r.talker), ts: r.ts, summary: text(r.summary), summaryTruncated: Boolean(r.cut) }));
   });
 }
+// Identities that a message page can actually return: the owner of every
+// Msg_<md5(talker)> table present in the message databases. Whole-directory
+// authority used to read all of contact.db on every page, and no page can
+// return a row for an identity without a message table. On the recorded
+// archive that was 3,892 of a 5,000-row budget (77.8%) spent per page before
+// the page itself was read, so a 349-text day spanning 7-9 pages walked the
+// fixed budget for rows that were then discarded. statistics() already scoped
+// the same read this way; this makes the two agree.
+function messageHashes(catalog) {
+  const hashes = new Set();
+  for (const rel of catalog.metadata.files.filter(path => path.startsWith('message/'))) withDb(catalog, rel, db => {
+    for (const table of tables(db, catalog.limits)) if (/^Msg_[a-f0-9]{32}$/i.test(table.name)) hashes.add(table.name.slice(4).toLowerCase());
+  });
+  return hashes;
+}
 function authorizedTalkers(catalog, scope, q, budget) {
   if (q.talker !== undefined) return [q.talker]; if (!scope.allConversations) return scope.talkers;
+  const hashes = [...messageHashes(catalog)];
+  if (!hashes.length) return [];
   return withDb(catalog, 'contact/contact.db', db => {
     const t = knownTable(db, catalog.limits, ['contact', 'friend', 'user', 'WCContact'], CONTACT, ['talker']);
-    // Whole-archive authority is bounded by total rows read. maxTalkers limits
-    // explicitly selected ACL lists, not the size of an authorized directory.
-    const rows = selected(db, 'SELECT ' + bounded(qi(t.cols.talker), 256) + ' AS talker, typeof(' + qi(t.cols.talker) + ")='blob' OR length(CAST(" + qi(t.cols.talker) + ' AS BLOB)) > 256 AS bad FROM ' + qi(t.name) + ' ORDER BY talker COLLATE BINARY LIMIT ?', [budget.max - budget.count + 1], budget);
+    // Whole-archive authority is still bounded by total rows read. maxTalkers
+    // limits explicitly selected ACL lists, not the size of an authorized
+    // directory, so the bound stays the row budget and the identity list is
+    // narrowed by what the message databases can match.
+    db.function('_archive_hash', { deterministic: true }, value => typeof value === 'string' ? createHash('md5').update(value).digest('hex') : null);
+    const rows = selected(db, 'SELECT ' + bounded(qi(t.cols.talker), 256) + ' AS talker, typeof(' + qi(t.cols.talker) + ")='blob' OR length(CAST(" + qi(t.cols.talker) + ' AS BLOB)) > 256 AS bad FROM ' + qi(t.name)
+      + ' WHERE _archive_hash(' + qi(t.cols.talker) + ') IN (' + hashes.map(() => '?').join(',') + ') ORDER BY talker COLLATE BINARY LIMIT ?', [...hashes, budget.max - budget.count + 1], budget);
     if (rows.some(r => r.bad || !r.talker || Buffer.byteLength(r.talker) > 256)) fail('unsupported-content');
     return [...new Set(rows.map(r => text(r.talker)))];
   });
@@ -352,7 +373,7 @@ function messages(catalog, scope, q, budget) {
       const id = bounded(qi(c.id), 128), type = c.type ? bounded(qi(c.type), 32) : 'NULL';
       const sender = c.sender ? 'CASE WHEN typeof(' + qi(c.sender) + ")!='blob' AND length(CAST(" + qi(c.sender) + ' AS BLOB)) <= 128 THEN CAST(' + qi(c.sender) + ' AS TEXT) END' : 'NULL';
       const selectedRows = selected(db, 'SELECT ' + rowRef + ' AS rowRef, ' + id + ' AS id, _archive_epoch(' + qi(c.time) + ') AS ts, ' + type + ' AS type, ' + sender + ' AS senderId, '
-        + bounded(content, 1024) + ' AS content, length(CAST(' + content + ' AS TEXT)) > 1024 AS cut FROM ' + qi(table.name)
+        + 'substr(CAST(' + content + ' AS TEXT),' + ((q.contentOffset ?? 0) + 1) + ',1024) AS content, length(CAST(' + content + ' AS TEXT)) > ' + ((q.contentOffset ?? 0) + 1024) + ' AS cut FROM ' + qi(table.name)
         + ' WHERE ' + clauses.map(c => '(' + c + ')').join(' AND ') + ' ORDER BY ts DESC, id COLLATE BINARY, rowRef COLLATE BINARY LIMIT ?', [...params, q.offset + q.limit + 1], budget);
       const senderIds = [...new Set(selectedRows.filter(row => row.senderId !== null && Number.isSafeInteger(Number(row.senderId))).map(row => Number(row.senderId)))];
       const nameTables = senderIds.length ? tables(db, catalog.limits, ['Name2Id']).filter(item => item.regular) : [];
@@ -391,7 +412,8 @@ function contentRows(catalog, scope, q, budget) {
     }
     const where = clauses.map(c => '(' + c + ')').join(' AND ');
     if (q.action === 'contentStats') return selected(db, 'SELECT kind AS sourceKind,count(*) AS total,max(ts) AS latestTs FROM records WHERE ' + where + ' GROUP BY kind ORDER BY kind', params, budget);
-    return selected(db, 'SELECT record_ref,kind,talker,ts,substr(title,1,256) AS title,substr(content,1,1024) AS content,length(content)>1024 AS cut,substr(url,1,2048) AS url,metadata FROM records WHERE '
+    const contentOffset = q.contentOffset ?? 0;
+    return selected(db, 'SELECT record_ref,kind,talker,ts,substr(title,' + (contentOffset + 1) + ',1024) AS title,substr(content,' + (contentOffset + 1) + ',1024) AS content,(length(content)>' + (contentOffset + 1024) + ' OR length(title)>' + (contentOffset + 1024) + ') AS cut,substr(url,1,2048) AS url,metadata FROM records WHERE '
       + where + ' ORDER BY ts DESC,record_ref LIMIT ? OFFSET ?', [...params, q.limit + 1, q.offset], budget)
       .map(row => ({ sourceKind: row.kind, talker: row.talker, ts: row.ts,
         localTime: row.ts === null ? null : localTime.format(new Date(row.ts * 1000)).replace(' ', 'T').replace(' GMT', ''),
